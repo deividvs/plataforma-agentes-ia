@@ -1,3 +1,5 @@
+const flowbiteReact = require("flowbite-react/plugin/tailwindcss");
+
 const brand = {
   ink: '#020323',
   canvas: '#f7f7f7',
@@ -8,7 +10,8 @@ const brand = {
 module.exports = {
   darkMode: ["class"],
   content: [
-    "./src/**/*.{js,jsx,ts,tsx}", // Legacy paths
+    "./src/**/*.{js,jsx,ts,tsx}",
+    ".flowbite-react/class-list.json" // Legacy paths
   ],
   theme: {
     container: {
@@ -126,5 +129,5 @@ module.exports = {
       },
     },
   },
-  plugins: [],
+  plugins: [flowbiteReact],
 };

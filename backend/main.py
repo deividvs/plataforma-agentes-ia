@@ -97,6 +97,7 @@ from backend.routes.agents_sdk_routes import router as agents_sdk_router
 from backend.routes.ai_credits_routes import router as ai_credits_router
 from backend.routes.ai_provider_routes import router as ai_provider_router
 from backend.routes.password_reset_routes import router as password_reset_router
+from backend.routes.evolution_routes import router as evolution_router
 from backend.services.company_access_control import (
     CompanyOperationalLockBusyError,
     IdentityOperationBusyError,
@@ -422,6 +423,7 @@ app.include_router(agent_workforces_router, prefix="/api", tags=["Agent Workforc
 app.include_router(agents_sdk_router)
 app.include_router(ai_credits_router, prefix="/api")
 app.include_router(ai_provider_router, prefix="/api")
+app.include_router(evolution_router, tags=["evolution"])
 
 app.include_router(whatsapp_campaign_routes_router, tags=["WhatsApp Campaigns"])
 from backend.routes import calendar_routes
