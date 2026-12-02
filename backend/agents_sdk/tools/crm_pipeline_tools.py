@@ -186,7 +186,85 @@ def create_crm_pipeline_tools(
         finally:
             db.close()
 
-    return [list_crm_pipeline_stages, move_lead_crm_stage]
+    @function_tool
+    async def update_lead_name(
+        context: RunContextWrapper,
+        name: Annotated[str, Field(description="Nome que o próprio lead informou na conversa, como ele quer ser chamado.")],
+    ) -> Dict[str, Any]:
+        """Grava no CRM o nome do lead atual. Use assim que o lead disser o nome (ou corrigir); não invente nem deduza."""
+
+        from backend.db import get_db
+        from backend.models import Contact
+
+        runtime_context = getattr(context, "context", None)
+        resolved_phone = _normalize_phone(getattr(runtime_context, "contact_phone", None) or "")
+        clean_name = _clean_lead_name(name)
+        if not clean_name:
+            return {
+                "success": False,
+                "error": "invalid_name",
+                "message_for_agent": "Nome inválido. Só grave um nome que o lead tenha dito explicitamente.",
+            }
+
+        db = next(get_db())
+        try:
+            lead = _find_lead(db=db, company_id=company_id, phone=resolved_phone)
+            if not lead:
+                return {
+                    "success": False,
+                    "error": "lead_not_found",
+                    "message_for_agent": "Não encontrei este lead no CRM da empresa.",
+                }
+            if (lead.name or "").strip() == clean_name:
+                return {
+                    "success": True,
+                    "changed": False,
+                    "lead": _serialize_lead(lead),
+                    "message_for_agent": "O nome do lead já estava salvo.",
+                }
+
+            lead.name = clean_name
+            candidates = _phone_candidates(resolved_phone)
+            if candidates:
+                (
+                    db.query(Contact)
+                    .filter(Contact.company_id == company_id, Contact.phone.in_(candidates))
+                    .update({Contact.name: clean_name}, synchronize_session=False)
+                )
+            db.commit()
+            db.refresh(lead)
+            return {
+                "success": True,
+                "changed": True,
+                "lead": _serialize_lead(lead),
+                "message_for_agent": "Nome do lead salvo no CRM.",
+            }
+        except Exception:
+            db.rollback()
+            logger.exception("[CrmPipelineTool] update_lead_name failed")
+            return {
+                "success": False,
+                "error": "update_failed",
+                "message_for_agent": "Não foi possível salvar o nome agora; siga a conversa normalmente.",
+            }
+        finally:
+            db.close()
+
+    return [list_crm_pipeline_stages, move_lead_crm_stage, update_lead_name]
+
+
+LEAD_NAME_MAX_LENGTH = 120
+
+
+def _clean_lead_name(value: Any) -> str:
+    """Normalize a lead-provided name; reject empty, phone-like or oversized values."""
+
+    name = re.sub(r"\s+", " ", str(value or "")).strip(" .,;:!?\"'")
+    if not name or len(name) > LEAD_NAME_MAX_LENGTH:
+        return ""
+    if not re.search(r"[^\W\d_]", name):
+        return ""
+    return name
 
 
 def _normalize_stage_rules(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

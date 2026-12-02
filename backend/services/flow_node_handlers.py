@@ -1494,12 +1494,12 @@ class CreateLeadHandler(BaseNodeHandler):
                         pipeline_id, current_stage_id
                     )
                     VALUES (
-                        :client_id, :company_id, :name, :phone, TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS'), NOW(),
+                        :client_id, :company_id, :name, :phone, NOW(), NOW(),
                         :pipeline_id, :current_stage_id
                     )
                     RETURNING id
                 """), {
-                    "client_id": str(client_id),
+                    "client_id": int(client_id),
                     "company_id": company_id,
                     "name": name or phone,
                     "phone": phone,

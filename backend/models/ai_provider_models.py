@@ -61,7 +61,7 @@ class AIProviderCredential(Base):
             name="uq_ai_provider_credentials_company_provider",
         ),
         CheckConstraint(
-            "provider = 'openai'",
+            "provider IN ('openai', 'openrouter')",
             name="chk_ai_provider_credentials_provider",
         ),
         CheckConstraint(

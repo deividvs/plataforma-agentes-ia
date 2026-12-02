@@ -1829,7 +1829,7 @@ def test_compile_workforce_agents_registers_crm_pipeline_tools():
     tool_names = [getattr(tool, "name", "") for tool in compiled.root_agent.tools]
     settings = compiled.configs_by_key["coordenador"].tools[0].settings
 
-    assert tool_names == ["list_crm_pipeline_stages", "move_lead_crm_stage"]
+    assert tool_names == ["list_crm_pipeline_stages", "move_lead_crm_stage", "update_lead_name"]
     assert settings["pipeline_id"] == 10
     assert settings["stage_rules"][0]["stage_id"] == 20
     assert not compiled.warnings

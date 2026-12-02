@@ -31,7 +31,9 @@ from agents import (
     OutputGuardrailTripwireTriggered,
     Runner,
     WebSearchTool,
+    function_tool,
 )
+from openai import AsyncOpenAI
 from openai.types.responses.web_search_tool import Filters as WebSearchFilters
 from sqlalchemy.orm import Session
 
@@ -63,6 +65,7 @@ from backend.services.ai_provider_service import (
     build_company_openai_run_config,
     get_company_openai_api_key,
     openai_run_trace,
+    run_config_uses_openrouter,
     safe_ai_provider_runtime_error,
 )
 
@@ -672,12 +675,26 @@ def run_agent_workforce_response(
                 debounced_messages,
             )
 
+        hosted_tools_supported = not run_config_uses_openrouter(run_config)
+        knowledge_api_key: Optional[str] = None
+        if not hosted_tools_supported:
+            # OpenRouter has no hosted File Search; the knowledge base stays in
+            # the company's OpenAI vector store and is queried with its key.
+            try:
+                knowledge_api_key = get_company_openai_api_key(db, company_id)
+            except Exception:
+                logger.warning(
+                    "[AgentWorkforce] OpenAI key unavailable for knowledge search company=%s",
+                    company_id,
+                )
         compiled = _compile_workforce_agents(
             agent_configs,
             root_agent_key,
             company_id=company_id,
             workforce_settings=workforce.settings or {},
             latest_user_message=message,
+            hosted_tools_supported=hosted_tools_supported,
+            knowledge_api_key=knowledge_api_key,
         )
         root_config = compiled.configs_by_key[root_agent_key]
         input_guardrail = _evaluate_custom_guardrails(root_config, "input", message)
@@ -2223,6 +2240,8 @@ def _compile_workforce_agents(
     company_id: Optional[int] = None,
     workforce_settings: Optional[Dict[str, Any]] = None,
     latest_user_message: str = "",
+    hosted_tools_supported: bool = True,
+    knowledge_api_key: Optional[str] = None,
 ) -> CompiledWorkforce:
     configs_by_key: Dict[str, AgentCreationConfig] = {}
     agents_by_key: Dict[str, Agent[Any]] = {}
@@ -2232,6 +2251,8 @@ def _compile_workforce_agents(
         company_id=company_id,
         workforce_settings=workforce_settings or {},
         latest_user_message=latest_user_message,
+        hosted_tools_supported=hosted_tools_supported,
+        knowledge_api_key=knowledge_api_key,
     )
     warnings.extend(settings_warnings)
     compiler = AgentConfigCompiler(registry=registry, strict_references=False)
@@ -2277,6 +2298,8 @@ def _prepare_workforce_agent_configs(
     company_id: Optional[int],
     workforce_settings: Dict[str, Any],
     latest_user_message: str,
+    hosted_tools_supported: bool = True,
+    knowledge_api_key: Optional[str] = None,
 ) -> tuple[Dict[str, Any], AgentRuntimeRegistry, List[str]]:
     agent_context = (
         workforce_settings.get("agent_context")
@@ -2479,6 +2502,11 @@ def _prepare_workforce_agent_configs(
     )
     vector_store_id = str(file_search.get("vector_store_id") or "").strip()
     file_search_enabled = bool(vector_store_id) and file_search.get("enabled", True) is not False
+    if file_search_enabled and not hosted_tools_supported and not knowledge_api_key:
+        file_search_enabled = False
+        warnings.append(
+            "knowledge.file_search: skipped; OpenAI key needed to query the knowledge base"
+        )
     if file_search_enabled:
         max_results = _safe_int(
             file_search.get("max_num_results"),
@@ -2491,6 +2519,12 @@ def _prepare_workforce_agent_configs(
             FileSearchTool(
                 vector_store_ids=[vector_store_id],
                 max_num_results=max_results,
+            )
+            if hosted_tools_supported
+            else _build_knowledge_search_function_tool(
+                api_key=str(knowledge_api_key),
+                vector_store_id=vector_store_id,
+                max_results=max_results,
             ),
         )
 
@@ -2500,6 +2534,9 @@ def _prepare_workforce_agent_configs(
         else {}
     )
     web_search_enabled = bool(web_search.get("enabled"))
+    if web_search_enabled and not hosted_tools_supported:
+        web_search_enabled = False
+        warnings.append("knowledge.web_search: skipped; not available through OpenRouter")
     if web_search_enabled:
         allowed_domains = _parse_allowed_domains(web_search.get("allowed_domains"))
         registry.register_tool(
@@ -2558,6 +2595,67 @@ def _prepare_workforce_agent_configs(
         warnings.append("knowledge.web_search: enabled")
 
     return prepared, registry, warnings
+
+
+KNOWLEDGE_SEARCH_MAX_CHARS = 6000
+
+
+def _format_knowledge_search_results(results: Any) -> str:
+    """Turn vector store search hits into plain text for the model."""
+
+    blocks: List[str] = []
+    for item in getattr(results, "data", None) or []:
+        filename = str(getattr(item, "filename", "") or "documento")
+        parts = [
+            str(getattr(part, "text", "") or "").strip()
+            for part in (getattr(item, "content", None) or [])
+            if getattr(part, "type", "text") == "text"
+        ]
+        text = "\n".join(part for part in parts if part)
+        if text:
+            blocks.append(f"[{filename}]\n{text}")
+    if not blocks:
+        return "Nenhum trecho relevante encontrado na base de conhecimento."
+    return "\n\n---\n\n".join(blocks)[:KNOWLEDGE_SEARCH_MAX_CHARS]
+
+
+def _build_knowledge_search_function_tool(
+    *,
+    api_key: str,
+    vector_store_id: str,
+    max_results: int,
+) -> Any:
+    """File Search equivalent as a function tool, for providers without hosted tools."""
+
+    @function_tool(name_override="consultar_base_de_conhecimento")
+    async def consultar_base_de_conhecimento(consulta: str) -> str:
+        """Consulta os documentos e links indexados da empresa (preços, garantia, links, políticas, FAQ).
+
+        Use sempre que a resposta depender de um fato da empresa que você não tenha certeza.
+
+        Args:
+            consulta: A pergunta ou os termos a buscar, em linguagem natural.
+        """
+
+        client = AsyncOpenAI(api_key=api_key, max_retries=1, timeout=20.0)
+        try:
+            results = await client.vector_stores.search(
+                vector_store_id=vector_store_id,
+                query=consulta,
+                max_num_results=max_results,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[AgentWorkforce] Knowledge search failed vector_store=%s error=%s",
+                vector_store_id,
+                type(exc).__name__,
+            )
+            return "Não foi possível consultar a base de conhecimento agora."
+        finally:
+            await client.close()
+        return _format_knowledge_search_results(results)
+
+    return consultar_base_de_conhecimento
 
 
 def _raw_agent_config_has_audio_voice(config: Dict[str, Any]) -> bool:

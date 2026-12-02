@@ -26,6 +26,10 @@ from backend.runtime_settings import APP_NAME
 
 
 OPENAI_PROVIDER = "openai"
+OPENROUTER_PROVIDER = "openrouter"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_OPENAI_MODEL_PREFIX = "openai/"
+DEFAULT_OPENROUTER_VALIDATION_TIMEOUT_SECONDS = 15.0
 AI_PROVIDER_TOKEN_ENCRYPTION_KEY_ENV = "AI_PROVIDER_TOKEN_ENCRYPTION_KEY"
 DEFAULT_OPENAI_VALIDATION_TIMEOUT_SECONDS = 15.0
 REQUIRED_OPENAI_RUNTIME_MODEL = "gpt-4o-mini"
@@ -440,6 +444,166 @@ def get_company_openai_api_key(db: Session, company_id: int) -> str:
     return decrypt_openai_api_key(credential.api_key_encrypted)
 
 
+def openrouter_model_id(model_name: Optional[str]) -> str:
+    """Map a platform model id (``gpt-5.6-sol``) to its OpenRouter id (``openai/gpt-5.6-sol``)."""
+
+    name = (model_name or "").strip() or REQUIRED_OPENAI_RUNTIME_MODEL
+    if "/" in name:
+        return name
+    return f"{OPENROUTER_OPENAI_MODEL_PREFIX}{name}"
+
+
+class OpenRouterModelProvider(OpenAIProvider):
+    """Agents SDK provider that sends model calls to OpenRouter.
+
+    Uses Chat Completions, the OpenRouter API with the broadest support. Hosted
+    OpenAI tools (File Search, Web Search) are not available on this path; the
+    workforce runner swaps File Search for a function tool.
+    """
+
+    def __init__(self, *, api_key: str) -> None:
+        super().__init__(
+            api_key=api_key,
+            base_url=OPENROUTER_BASE_URL,
+            use_responses=False,
+        )
+
+    def get_model(self, model_name: Optional[str]):
+        return super().get_model(openrouter_model_id(model_name))
+
+
+def run_config_uses_openrouter(run_config: Any) -> bool:
+    return isinstance(
+        getattr(run_config, "model_provider", None),
+        OpenRouterModelProvider,
+    )
+
+
+def get_company_openrouter_credential(
+    db: Session,
+    company_id: int,
+) -> Optional[AIProviderCredential]:
+    if not company_id:
+        return None
+    return (
+        db.query(AIProviderCredential)
+        .filter(
+            AIProviderCredential.company_id == int(company_id),
+            AIProviderCredential.provider == OPENROUTER_PROVIDER,
+        )
+        .one_or_none()
+    )
+
+
+def get_company_openrouter_api_key(db: Session, company_id: int) -> Optional[str]:
+    """Return the company's OpenRouter key when one is saved and valid."""
+
+    credential = get_company_openrouter_credential(db, company_id)
+    if (
+        credential is None
+        or credential.provider != OPENROUTER_PROVIDER
+        or credential.status != "valid"
+    ):
+        return None
+    return decrypt_openai_api_key(credential.api_key_encrypted)
+
+
+def validate_openrouter_api_key(
+    api_key: str,
+    *,
+    timeout_seconds: float = DEFAULT_OPENROUTER_VALIDATION_TIMEOUT_SECONDS,
+) -> list[str]:
+    """Check the key with OpenRouter and list allowlisted models it can route."""
+
+    import httpx
+
+    secret = (api_key or "").strip()
+    if not secret:
+        raise AIProviderValidationError(
+            "Informe uma chave OpenRouter",
+            credential_status="invalid",
+            http_status_code=400,
+        )
+    try:
+        with httpx.Client(base_url=OPENROUTER_BASE_URL, timeout=timeout_seconds) as client:
+            key_response = client.get(
+                "/key",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            if key_response.status_code in (401, 403):
+                raise AIProviderValidationError(
+                    "A chave OpenRouter foi recusada",
+                    credential_status="invalid",
+                    http_status_code=400,
+                )
+            key_response.raise_for_status()
+            models_response = client.get("/models")
+            models_response.raise_for_status()
+            routed_ids = {
+                str(item.get("id") or "")
+                for item in (models_response.json().get("data") or [])
+                if isinstance(item, dict)
+            }
+    except AIProviderValidationError:
+        raise
+    except Exception:
+        raise AIProviderValidationError(
+            "Não foi possível validar a chave OpenRouter",
+            credential_status="error",
+            http_status_code=503,
+        ) from None
+
+    supported = [
+        model_id
+        for model_id in OPENAI_MODEL_ALLOWLIST
+        if openrouter_model_id(model_id) in routed_ids
+    ]
+    if not supported:
+        raise AIProviderValidationError(
+            f"O OpenRouter não oferece modelos compatíveis com a {APP_NAME}",
+            credential_status="invalid",
+            http_status_code=400,
+        )
+    return supported
+
+
+def configure_company_openrouter_api_key(
+    db: Session,
+    company_id: int,
+    api_key: str,
+) -> AIProviderCredential:
+    """Save the OpenRouter key; agent runs then route their models through it."""
+
+    supported_models = validate_openrouter_api_key(api_key)
+    ensure_company_workforce_models_are_supported(db, company_id, supported_models)
+    encrypted_api_key = encrypt_openai_api_key(api_key)
+    credential = get_company_openrouter_credential(db, company_id)
+    if credential is None:
+        credential = AIProviderCredential(
+            company_id=int(company_id),
+            provider=OPENROUTER_PROVIDER,
+            api_key_encrypted=encrypted_api_key,
+        )
+        db.add(credential)
+
+    credential.api_key_encrypted = encrypted_api_key
+    credential.status = "valid"
+    credential.available_models = supported_models
+    credential.last_validated_at = datetime.now(timezone.utc)
+    credential.last_error = None
+    return credential
+
+
+def remove_company_openrouter_api_key(db: Session, company_id: int) -> bool:
+    """Delete the OpenRouter key; agent runs go back to OpenAI directly."""
+
+    credential = get_company_openrouter_credential(db, company_id)
+    if credential is None:
+        return False
+    db.delete(credential)
+    return True
+
+
 def build_company_openai_run_config(
     db: Session,
     company_id: int,
@@ -447,7 +611,20 @@ def build_company_openai_run_config(
     tracing_disabled: bool = True,
     model_override: Optional[str] = REQUIRED_OPENAI_RUNTIME_MODEL,
 ) -> RunConfig:
-    """Build an Agents SDK config whose provider exists only for this run."""
+    """Build an Agents SDK config whose provider exists only for this run.
+
+    When the company saved a valid OpenRouter key, model calls go through
+    OpenRouter; otherwise they go to OpenAI with the company's OpenAI key.
+    """
+
+    openrouter_api_key = get_company_openrouter_api_key(db, company_id)
+    if openrouter_api_key:
+        return RunConfig(
+            model=model_override,
+            model_provider=OpenRouterModelProvider(api_key=openrouter_api_key),
+            tracing_disabled=tracing_disabled,
+            trace_include_sensitive_data=False,
+        )
 
     api_key = get_company_openai_api_key(db, company_id)
     return RunConfig(
